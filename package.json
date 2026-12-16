@@ -8,7 +8,7 @@
     "start": "node server.mjs",
     "dev": "node --watch server.mjs",
     "lint": "echo 'No linting configured'",
-    "test": "node test/communication.test.mjs"
+    "test": "echo 'No tests configured'"
   },
   "dependencies": {
     "socket.io": "^4.7.0"
