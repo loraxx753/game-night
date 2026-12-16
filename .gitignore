@@ -2,3 +2,9 @@
 node_modules/
 dist/
 .env
+.env.*
+diary/son/*
+!diary/son/.gitkeep
+packs/parent/*private*
+*.vault.json
+test/.tmp-*

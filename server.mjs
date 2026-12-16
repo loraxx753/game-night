@@ -1,183 +1,346 @@
 import { createServer } from 'http';
 import { Server } from 'socket.io';
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync, statSync } from 'fs';
 import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dirname, join, normalize, resolve, sep } from 'path';
+import {
+  createCommunicationRoom,
+  getRoom,
+  bindSocket,
+  handleChat,
+  getTranscript,
+  diaryStatus,
+  setupDiary,
+  unlockSonDiary,
+  lockSonDiary,
+  SESSION,
+} from './lib/communication-rooms.mjs';
+import { DIARY_DIR, PARENT_PACK_DIR, ensureStoreDirs } from './lib/stores.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+ensureStoreDirs();
 
-// Create HTTP server that serves our HTML files
-const server = createServer((req, res) => {
-  let filePath = req.url === '/' ? '/index.html' : req.url;
-  
-  // Remove query parameters
-  filePath = filePath.split('?')[0];
-  
+const ROOT = resolve(__dirname);
+
+function isBlockedStaticPath(fullPath) {
+  const diary = DIARY_DIR.endsWith(sep) ? DIARY_DIR : DIARY_DIR + sep;
+  // Never serve diary vault or any file under diary/
+  if (fullPath === DIARY_DIR || fullPath.startsWith(diary)) return true;
+  // Never serve .env
+  if (fullPath.endsWith(`${sep}.env`) || fullPath.endsWith(`${sep}.env.local`)) return true;
+  return false;
+}
+
+function safeJoinPublic(urlPath) {
+  let filePath = urlPath === '/' ? '/index.html' : urlPath;
+  filePath = filePath.split('?')[0].split('#')[0];
+  const decoded = decodeURIComponent(filePath);
+  const normalized = normalize(decoded).replace(/^(\.\.(\/|\\|$))+/, '');
+  const full = resolve(join(ROOT, normalized));
+  if (full !== ROOT && !full.startsWith(ROOT + sep)) {
+    return null;
+  }
+  if (isBlockedStaticPath(full)) return null;
+  return full;
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  if (!chunks.length) return {};
   try {
-    const fullPath = join(__dirname, filePath);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  // --- Communication HTTP API (no diary plaintext ever returned to parent) ---
+  if (url.pathname.startsWith('/api/communication/')) {
+    try {
+      if (req.method === 'GET' && url.pathname === '/api/communication/diary-status') {
+        return sendJson(res, 200, diaryStatus());
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/communication/rooms') {
+        const body = await readBody(req);
+        const sessionType = body.sessionType || SESSION.PARENT_SOLO;
+        const room = createCommunicationRoom(sessionType, {
+          parentName: body.parentName || 'Parent',
+        });
+        return sendJson(res, 200, { success: true, room });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/communication/diary/setup') {
+        const body = await readBody(req);
+        const result = setupDiary(body.passphrase, body.initialText || '');
+        return sendJson(res, 200, { success: true, ...result });
+      }
+
+      if (req.method === 'GET' && url.pathname.startsWith('/api/communication/rooms/')) {
+        const parts = url.pathname.split('/');
+        const roomCode = parts[4];
+        const room = getRoom(roomCode);
+        if (!room) return sendJson(res, 404, { success: false, error: 'room not found' });
+        const role = url.searchParams.get('role') || 'parent';
+        if (parts[5] === 'transcript') {
+          const transcript = getTranscript(roomCode, role);
+          return sendJson(res, 200, { success: true, transcript });
+        }
+        return sendJson(res, 200, {
+          success: true,
+          room: {
+            roomCode: room.roomCode,
+            sessionType: room.sessionType,
+            members: room.members.map((m) => ({ id: m.id, role: m.role, name: m.name })),
+          },
+        });
+      }
+
+      return sendJson(res, 404, { success: false, error: 'not found' });
+    } catch (err) {
+      return sendJson(res, 400, { success: false, error: err.message || 'error' });
+    }
+  }
+
+  // Block direct pack listing via naive directory? Allow reading pack markdown as static is ok
+  // (parent-facing). Diary blocked above.
+
+  const fullPath = safeJoinPublic(url.pathname);
+  if (!fullPath || !existsSync(fullPath) || !statSync(fullPath).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('File not found');
+    return;
+  }
+
+  try {
     const content = readFileSync(fullPath);
-    
-    // Set appropriate content type
-    const ext = filePath.split('.').pop();
+    const ext = fullPath.split('.').pop();
     const contentTypes = {
-      'html': 'text/html; charset=utf-8',
-      'js': 'text/javascript',
-      'mjs': 'text/javascript',
-      'css': 'text/css',
-      'json': 'application/json'
+      html: 'text/html; charset=utf-8',
+      js: 'text/javascript',
+      mjs: 'text/javascript',
+      css: 'text/css',
+      json: 'application/json',
+      md: 'text/markdown; charset=utf-8',
     };
-    
-    const contentType = contentTypes[ext] || 'text/plain';
-    res.writeHead(200, { 'Content-Type': contentType });
+    res.writeHead(200, { 'Content-Type': contentTypes[ext] || 'text/plain' });
     res.end(content);
-    
-  } catch (error) {
+  } catch {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('File not found');
   }
 });
 
-// Setup Socket.IO for WebSocket communication
 const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
+  cors: { origin: '*', methods: ['GET', 'POST'] },
 });
 
-// Store active rooms: roomCode -> { host: socketId, players: [socketIds] }
-const rooms = new Map();
+// Legacy poker rooms
+const pokerRooms = new Map();
 
 io.on('connection', (socket) => {
-  console.log(`🔌 Client connected: ${socket.id}`);
-  
-  // Host creates a new room
+  console.log(`Client connected: ${socket.id}`);
+
+  // -------- Communication sessions --------
+  socket.on('comm:create', (data, callback) => {
+    try {
+      const room = createCommunicationRoom(data?.sessionType || SESSION.PARENT_SOLO, {
+        parentName: data?.parentName || 'Parent',
+      });
+      const role = data?.role || (data?.sessionType === SESSION.SON_DIARY ? 'son' : 'parent');
+      const name = data?.name || data?.parentName || (role === 'son' ? 'Son' : 'Parent');
+      bindSocket(room.roomCode, role, socket.id, name);
+      socket.join(`comm:${room.roomCode}`);
+      socket.commRoom = room.roomCode;
+      socket.commRole = role;
+      callback?.({ success: true, room: getRoom(room.roomCode) ? {
+        roomCode: room.roomCode,
+        sessionType: getRoom(room.roomCode).sessionType,
+        members: getRoom(room.roomCode).members.map((m) => ({ id: m.id, role: m.role, name: m.name })),
+        inviteEnabled: true,
+      } : room });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('comm:join', (data, callback) => {
+    try {
+      const roomCode = String(data?.roomCode || '').toUpperCase();
+      const room = getRoom(roomCode);
+      if (!room) {
+        callback?.({ success: false, error: 'Room not found' });
+        return;
+      }
+      const role = data?.role || 'son';
+      const view = bindSocket(roomCode, role, socket.id, data?.name);
+      socket.join(`comm:${roomCode}`);
+      socket.commRoom = roomCode;
+      socket.commRole = role;
+      io.to(`comm:${roomCode}`).emit('comm:room', view);
+      callback?.({ success: true, room: view });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('comm:diary-setup', (data, callback) => {
+    try {
+      const result = setupDiary(data?.passphrase, data?.initialText || '');
+      callback?.({ success: true, ...result });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('comm:diary-status', (_data, callback) => {
+    callback?.({ success: true, ...diaryStatus() });
+  });
+
+  socket.on('comm:diary-unlock', (data, callback) => {
+    try {
+      const roomCode = socket.commRoom || data?.roomCode;
+      if (socket.commRole === 'parent') {
+        callback?.({ success: false, error: 'parent cannot unlock diary' });
+        return;
+      }
+      const result = unlockSonDiary(roomCode, data?.passphrase);
+      // Do not emit diary plaintext to the room
+      socket.emit('comm:diary-unlocked', { unlocked: true });
+      callback?.({ success: true, ...result });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('comm:diary-lock', (_data, callback) => {
+    try {
+      if (socket.commRoom) lockSonDiary(socket.commRoom);
+      callback?.({ success: true, locked: true });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  socket.on('comm:chat', async (data, callback) => {
+    try {
+      const roomCode = socket.commRoom || data?.roomCode;
+      const room = getRoom(roomCode);
+      if (!room) {
+        callback?.({ success: false, error: 'room not found' });
+        return;
+      }
+      // Parent must not chat on son_diary rooms
+      if (room.sessionType === SESSION.SON_DIARY && socket.commRole === 'parent') {
+        callback?.({ success: false, error: 'parent cannot access diary session' });
+        return;
+      }
+
+      const result = await handleChat(roomCode, {
+        role: socket.commRole || data?.role || 'parent',
+        name: data?.name,
+        text: data?.text || '',
+        saveToDiary: Boolean(data?.saveToDiary) && room.sessionType === SESSION.SON_DIARY,
+      });
+
+      // Son diary: only emit to this socket (private). Parent/mediated: room broadcast.
+      if (room.sessionType === SESSION.SON_DIARY) {
+        socket.emit('comm:message', result.human);
+        socket.emit('comm:message', result.ai);
+      } else {
+        io.to(`comm:${roomCode}`).emit('comm:message', result.human);
+        io.to(`comm:${roomCode}`).emit('comm:message', result.ai);
+      }
+      callback?.({ success: true, ai: result.ai });
+    } catch (err) {
+      callback?.({ success: false, error: err.message });
+    }
+  });
+
+  // -------- Legacy poker --------
   socket.on('create-room', (callback) => {
-    // Generate simple 6-character room code
     const roomCode = Math.random().toString(36).slice(2, 8).toUpperCase();
-    
-    rooms.set(roomCode, {
+    pokerRooms.set(roomCode, {
       host: socket.id,
       players: new Set(),
-      gameType: 'poker' // Default game type
+      gameType: 'poker',
     });
-    
     socket.join(roomCode);
     socket.roomCode = roomCode;
     socket.isHost = true;
-    
-    console.log(`🏠 Room created: ${roomCode} by ${socket.id}`);
-    
-    if (callback) {
-      callback({ success: true, roomCode });
-    }
+    callback?.({ success: true, roomCode });
   });
-  
-  // Player joins an existing room
+
   socket.on('join-room', (data, callback) => {
-    const { roomCode, playerId, chips } = data;
-    const room = rooms.get(roomCode);
-    
+    const { roomCode, playerId, chips } = data || {};
+    const room = pokerRooms.get(roomCode);
     if (!room) {
-      if (callback) callback({ success: false, error: 'Room not found' });
+      callback?.({ success: false, error: 'Room not found' });
       return;
     }
-    
-    // Join the room
     socket.join(roomCode);
     room.players.add(playerId);
     socket.roomCode = roomCode;
     socket.playerId = playerId;
     socket.isHost = false;
-    
-    console.log(`👤 Player ${playerId} joined room ${roomCode}`);
-    
-    // Send room info to player (including game type)
-    socket.emit('room-info', { 
-      roomCode, 
+    socket.emit('room-info', {
+      roomCode,
       gameType: room.gameType || 'basic',
-      playerCount: room.players.size 
+      playerCount: room.players.size,
     });
-    
-    // Notify host about new player
     socket.to(roomCode).emit('player-joined', { playerId, chips });
-    
-    if (callback) {
-      callback({ success: true, roomCode });
-    }
+    callback?.({ success: true, roomCode });
   });
-  
-  // Relay any message to all other clients in the room
+
   socket.on('relay-message', (message) => {
-    if (!socket.roomCode) {
-      console.warn(`⚠️  Client ${socket.id} tried to send message without being in a room`);
-      return;
-    }
-
-    // Add sender info
-    const messageWithSender = {
-      from: socket.id,
-      ...message
-    };
-
-    // Check if this is a targeted message
+    if (!socket.roomCode) return;
+    const messageWithSender = { from: socket.id, ...message };
     if (message.targetPlayer) {
-      // Find the target player's socket
-      const room = rooms.get(socket.roomCode);
+      const room = pokerRooms.get(socket.roomCode);
       if (room && room.players.has(message.targetPlayer)) {
-        // Send to specific player only
-        const targetSocket = Array.from(io.sockets.sockets.values())
-          .find(s => s.roomCode === socket.roomCode && s.playerId === message.targetPlayer);
-        
-        if (targetSocket) {
-          targetSocket.emit('message', messageWithSender);
-          console.log(`📨 Sent targeted message to ${message.targetPlayer} in room ${socket.roomCode}: ${message.type || 'unknown'}`);
-        }
+        const targetSocket = Array.from(io.sockets.sockets.values()).find(
+          (s) => s.roomCode === socket.roomCode && s.playerId === message.targetPlayer,
+        );
+        if (targetSocket) targetSocket.emit('message', messageWithSender);
       }
     } else {
-      // Broadcast to all in room (including sender for confirmation)
       io.to(socket.roomCode).emit('message', messageWithSender);
-      console.log(`📨 Relayed message from ${socket.id} in room ${socket.roomCode}: ${message.type || 'unknown'}`);
     }
   });
 
-  // Handle messages from players (using send-message instead of relay-message)
   socket.on('send-message', (message) => {
-    if (!socket.roomCode) {
-      console.warn(`⚠️  Client ${socket.id} tried to send message without being in a room`);
-      return;
-    }
-
-    // Add sender info and broadcast to room
-    const messageWithSender = {
+    if (!socket.roomCode) return;
+    io.to(socket.roomCode).emit('message', {
       from: socket.id,
       fromPlayerId: socket.playerId,
-      ...message
-    };
+      ...message,
+    });
+  });
 
-    // Send to everyone in the room (including back to sender as confirmation)
-    io.to(socket.roomCode).emit('message', messageWithSender);
-    console.log(`📨 Sent message from ${socket.playerId || socket.id} in room ${socket.roomCode}: ${message.type || 'unknown'}`);
-  });  // Handle disconnection
   socket.on('disconnect', () => {
-    console.log(`🔌 Client disconnected: ${socket.id}`);
-    
-    if (socket.roomCode && rooms.has(socket.roomCode)) {
-      const room = rooms.get(socket.roomCode);
-      
+    if (socket.commRoom && socket.commRole === 'son') {
+      lockSonDiary(socket.commRoom);
+    }
+    if (socket.roomCode && pokerRooms.has(socket.roomCode)) {
+      const room = pokerRooms.get(socket.roomCode);
       if (socket.isHost) {
-        // Host left, notify players and cleanup
         socket.to(socket.roomCode).emit('host-disconnected');
-        rooms.delete(socket.roomCode);
-        console.log(`🏠 Room ${socket.roomCode} closed (host left)`);
+        pokerRooms.delete(socket.roomCode);
       } else {
-        // Player left, remove from room
         room.players.delete(socket.playerId);
         socket.to(socket.roomCode).emit('relay-message', {
           from: socket.id,
-          type: 'player-left'
+          type: 'player-left',
         });
-        console.log(`👤 Player ${socket.playerId} left room ${socket.roomCode}`);
       }
     }
   });
@@ -185,6 +348,8 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`🚀 Game Night server running on port ${PORT}`);
-  console.log(`📱 Open http://localhost:${PORT} to play!`);
+  console.log(`Game Night server on http://localhost:${PORT}`);
+  console.log(`Communication: /parent.html  /son.html  /mediated.html`);
+  console.log(`Parent pack dir: ${PARENT_PACK_DIR}`);
+  console.log(`Diary dir (not served): ${DIARY_DIR}`);
 });

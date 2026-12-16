@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Private self — diary</title>
+  <link rel="stylesheet" href="/styles/communication.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,600&display=swap" rel="stylesheet" />
+  <script src="/socket.io/socket.io.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <span class="badge son">Diary · private self</span>
+    <h1>Only you unlock this</h1>
+    <p class="lede">
+      As secure as a diary on this machine: encrypted at rest, unlocked with your passphrase.
+      Parent sessions and mediated rooms cannot read it.
+    </p>
+
+    <div id="gate" class="panel">
+      <div id="setupBlock">
+        <p class="meta">First time: create your vault (passphrase at least 8 characters).</p>
+        <label for="setupPass">New passphrase</label>
+        <input type="password" id="setupPass" autocomplete="new-password" />
+        <div class="row" style="margin-top: 0.6rem;">
+          <button type="button" id="btnSetup">Create diary</button>
+        </div>
+      </div>
+      <div id="unlockBlock" class="hidden" style="margin-top: 1rem;">
+        <label for="unlockPass">Passphrase</label>
+        <input type="password" id="unlockPass" autocomplete="current-password" />
+        <div class="row" style="margin-top: 0.6rem;">
+          <button type="button" id="btnUnlock">Unlock</button>
+          <button type="button" class="danger hidden" id="btnLock">Lock now</button>
+        </div>
+      </div>
+      <p class="meta" id="gateMsg" style="margin-top: 0.75rem;"></p>
+    </div>
+
+    <div id="chat" class="hidden">
+      <div class="warn">Unlocked in memory only. Closing or locking wipes the session. Nothing here is sent to parent AI.</div>
+      <div class="panel">
+        <div class="transcript" id="transcript" aria-live="polite"></div>
+      </div>
+      <div class="panel composer">
+        <label for="message">Private message</label>
+        <textarea id="message" placeholder="Write for yourself…"></textarea>
+        <div class="row">
+          <button type="button" id="btnSend">Send</button>
+          <label class="meta" style="display:flex;align-items:center;gap:0.4rem;">
+            <input type="checkbox" id="saveDiary" checked />
+            Also save this entry into the encrypted diary
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <p class="meta"><a href="/">Back to Game Night</a> · <a href="/parent.html">Parent practice</a></p>
+  </div>
+
+  <script type="module">
+    const socket = io();
+    let roomCode = null;
+    let unlocked = false;
+
+    const gateMsg = document.getElementById('gateMsg');
+    const setupBlock = document.getElementById('setupBlock');
+    const unlockBlock = document.getElementById('unlockBlock');
+    const chat = document.getElementById('chat');
+    const transcriptEl = document.getElementById('transcript');
+    const btnLock = document.getElementById('btnLock');
+
+    function addBubble(msg) {
+      const div = document.createElement('div');
+      div.className = `bubble ${msg.ai ? 'ai' : 'son'}`;
+      div.innerHTML = `<div class="who">${msg.ai ? 'Private self' : 'You'}</div>`;
+      div.appendChild(document.createTextNode(msg.text || ''));
+      transcriptEl.appendChild(div);
+      transcriptEl.scrollTop = transcriptEl.scrollHeight;
+    }
+
+    function showUnlocked() {
+      unlocked = true;
+      chat.classList.remove('hidden');
+      btnLock.classList.remove('hidden');
+      gateMsg.textContent = 'Diary unlocked for this session only.';
+    }
+
+    socket.emit('comm:diary-status', {}, (res) => {
+      if (res?.exists) {
+        setupBlock.classList.add('hidden');
+        unlockBlock.classList.remove('hidden');
+        gateMsg.textContent = 'Vault found. Unlock to enter.';
+      } else {
+        setupBlock.classList.remove('hidden');
+        unlockBlock.classList.remove('hidden');
+        gateMsg.textContent = 'No vault yet — create one, then unlock.';
+      }
+    });
+
+    document.getElementById('btnSetup').addEventListener('click', () => {
+      const passphrase = document.getElementById('setupPass').value;
+      socket.emit('comm:diary-setup', { passphrase, initialText: '# Private diary\n\n' }, (res) => {
+        if (!res?.success) {
+          gateMsg.textContent = res?.error || 'setup failed';
+          return;
+        }
+        setupBlock.classList.add('hidden');
+        unlockBlock.classList.remove('hidden');
+        gateMsg.textContent = 'Vault created. Unlock with your passphrase.';
+      });
+    });
+
+    document.getElementById('btnUnlock').addEventListener('click', () => {
+      const passphrase = document.getElementById('unlockPass').value;
+      socket.emit('comm:create', { sessionType: 'son_diary', role: 'son', parentName: 'Son' }, (created) => {
+        if (!created?.success) {
+          gateMsg.textContent = created?.error || 'could not open session';
+          return;
+        }
+        roomCode = created.room.roomCode;
+        socket.commRole = 'son';
+        socket.emit('comm:join', { roomCode, role: 'son', name: 'Son' }, () => {
+          socket.emit('comm:diary-unlock', { roomCode, passphrase }, (res) => {
+            if (!res?.success) {
+              gateMsg.textContent = res?.error || 'unlock failed';
+              return;
+            }
+            document.getElementById('unlockPass').value = '';
+            showUnlocked();
+          });
+        });
+      });
+    });
+
+    document.getElementById('btnLock').addEventListener('click', () => {
+      socket.emit('comm:diary-lock', {}, () => {
+        unlocked = false;
+        chat.classList.add('hidden');
+        transcriptEl.innerHTML = '';
+        btnLock.classList.add('hidden');
+        gateMsg.textContent = 'Locked. Memory cleared for this session.';
+      });
+    });
+
+    socket.on('comm:message', (msg) => {
+      if (!unlocked) return;
+      addBubble(msg);
+    });
+
+    document.getElementById('btnSend').addEventListener('click', () => {
+      const text = document.getElementById('message').value.trim();
+      if (!text || !roomCode) return;
+      const saveToDiary = document.getElementById('saveDiary').checked;
+      socket.emit('comm:chat', { text, name: 'Son', roomCode, saveToDiary }, (res) => {
+        if (!res?.success) gateMsg.textContent = res?.error || 'send failed';
+      });
+      document.getElementById('message').value = '';
+    });
+
+    window.addEventListener('beforeunload', () => {
+      socket.emit('comm:diary-lock', {});
+    });
+  </script>
+</body>
+</html>

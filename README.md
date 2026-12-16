@@ -34,6 +34,18 @@ A modern, server-based game platform built with Node.js and Socket.IO. Play poke
 - **Color-coded cards** (red hearts/diamonds, black clubs/spades)
 - **Game message history** with timestamps
 
+## Communication (local persona)
+
+Parent-solo practice AI, son diary-grade private self, optional mediated room. See [COMMUNICATION.md](COMMUNICATION.md).
+
+- `/parent.html` — parent talks to AI alone (parent-facing pack only)
+- `/son.html` — encrypted diary / private self (passphrase unlock)
+- `/mediated.html` — shared room; AI never sees the diary
+
+```bash
+npm test   # isolation + session smoke tests
+```
+
 ## 🚀 Quick Start (30 seconds)
 
 ### Local Development
